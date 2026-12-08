@@ -36,7 +36,7 @@ def linear_cka_loss(
     hsic_ss = torch.linalg.matrix_norm(s.t() @ s, ord="fro").pow(2)
     hsic_tt = torch.linalg.matrix_norm(t.t() @ t, ord="fro").pow(2)
 
-    cka = hsic_st / (torch.sqrt(hsic_ss * hsic_tt) + 1e-6)
+    cka = hsic_st / torch.sqrt(hsic_ss * hsic_tt + 1e-8)
     return 1.0 - cka.clamp(0.0, 1.0)
 
 

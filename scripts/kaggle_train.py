@@ -445,7 +445,7 @@ def main() -> None:
         help="pipeline: async overlap Teacher on cuda:1 + Student on cuda:0; single: cuda:0 only",
     )
 
-    parser.add_argument("--muon-lr", type=float, default=0.005)
+    parser.add_argument("--muon-lr", type=float, default=0.003)
     parser.add_argument("--adamw-lr", type=float, default=3e-4)
     parser.add_argument("--checkpoint-dir", type=str, default=str(default_checkpoint_dir()))
     parser.add_argument("--resume", type=str, default="auto", help="auto | none | /path/to/ckpt.pt")
@@ -723,7 +723,14 @@ def main() -> None:
                         p.grad.mul_(inv_scale)
                 scaler.unscale_(optimizer.adamw)
 
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), dcfg.grad_clip)
+            grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), dcfg.grad_clip)
+            if not torch.isfinite(grad_norm):
+                print(
+                    f"[step {step}] Non-finite grad_norm ({grad_norm}); skipping optimizer step to protect weights.",
+                    flush=True,
+                )
+                optimizer.zero_grad()
+                continue
 
             if scaler.is_enabled():
                 has_nonfinite = any(
