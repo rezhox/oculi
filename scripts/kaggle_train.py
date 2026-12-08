@@ -690,12 +690,18 @@ def main() -> None:
                     if not torch.isfinite(loss):
                         t_ok = True if teacher_logits is None else bool(torch.isfinite(teacher_logits).all())
                         th_ok = True if teacher_hidden is None else bool(torch.isfinite(teacher_hidden).all())
+                        s_ok = bool(torch.isfinite(out.logits).all())
+                        l_ok = bool(torch.isfinite(out.expected_loops).all())
+                        del out, loss
+                        if use_dp:
+                            del logits, hidden, exp_loops, halt_probs, patch_loops
+                        if use_amp:
+                            torch.cuda.empty_cache()
                         diag = _diagnose_nan(raw_model, input_ids, images)
                         raise RuntimeError(
                             f"Non-finite loss at step {step}: "
                             f"teacher_logits_ok={t_ok}, teacher_hidden_ok={th_ok}, "
-                            f"student_logits_ok={bool(torch.isfinite(out.logits).all())}, "
-                            f"expected_loops_ok={bool(torch.isfinite(out.expected_loops).all())} | {diag}"
+                            f"student_logits_ok={s_ok}, expected_loops_ok={l_ok} | {diag}"
                         )
                     scaled_loss = loss / float(args.grad_accum)
 
