@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import queue
 import signal
+import socket
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ from typing import Iterator
 
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
@@ -309,7 +311,31 @@ def resolve_resume_path(resume_arg: str, ckpt_dir: Path) -> Path | None:
     return p
 
 
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _spawn_worker(rank: int, world_size: int, port: int, args: argparse.Namespace) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
+    _run_worker(args)
+
+
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
+
     parser = argparse.ArgumentParser(description="Resumable Kaggle training for smallestAI-Vision")
     parser.add_argument("--preset", choices=["56m", "32m"], default="56m")
     parser.add_argument("--mode", choices=["hf", "synthetic"], default="hf")
@@ -346,21 +372,20 @@ def main() -> None:
     is_ddp = "LOCAL_RANK" in os.environ and torch.cuda.is_available()
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     if not is_ddp and args.multi_gpu == "ddp" and n_gpus >= 2:
-        # Auto-launch parallel DDP workers across all GPUs so both T4s run simultaneously at full utilization
-        os.environ["PYTHONUNBUFFERED"] = "1"
-        cmd = [
-            sys.executable,
-            "-u",
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            f"--nproc_per_node={n_gpus}",
-            str(Path(__file__).resolve()),
-            *sys.argv[1:],
-        ]
-        print(f"Detected {n_gpus} GPUs — launching parallel DDP across all {n_gpus} GPUs...")
-        os.execvp(sys.executable, cmd)
+        port = _find_free_port()
+        print(
+            f"Detected {n_gpus} GPUs — spawning {n_gpus} parallel DDP workers (port {port})...",
+            flush=True,
+        )
+        mp.spawn(_spawn_worker, args=(n_gpus, port, args), nprocs=n_gpus, join=True)
+        return
 
+    _run_worker(args)
+
+
+def _run_worker(args: argparse.Namespace) -> None:
+    is_ddp = "LOCAL_RANK" in os.environ and torch.cuda.is_available()
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     if is_ddp:
         dist.init_process_group(backend="nccl")
         local_rank = int(os.environ["LOCAL_RANK"])
@@ -460,6 +485,8 @@ def main() -> None:
         else:
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M-Instruct")
+        if is_main:
+            print(f"Streaming first batch from {args.dataset} ({args.dataset_config or 'default'})...", flush=True)
         batch_iter = build_hf_stream(
             args.dataset,
             args.dataset_config or None,
