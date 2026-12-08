@@ -358,6 +358,56 @@ def _run_teacher_slice(
         return logits, hidden
 
 
+def _diagnose_nan(
+    raw_model: SmallestVisionModel,
+    input_ids: torch.Tensor,
+    images: torch.Tensor,
+) -> str:
+    """Pinpoint the exact layer/module where non-finite values first appear."""
+    parts = [
+        f"images_ok={bool(torch.isfinite(images).all())} range=[{float(images.min()):.3g},{float(images.max()):.3g}]",
+        f"ids_range=[{int(input_ids.min())},{int(input_ids.max())}]",
+    ]
+    hooks = []
+    first_bad: list[str] = []
+
+    def _make_hook(name: str):
+        def _hook(_mod, _inp, out) -> None:
+            if first_bad:
+                return
+            tensors = out if isinstance(out, tuple) else (out,)
+            for t in tensors:
+                if isinstance(t, torch.Tensor) and not torch.isfinite(t).all():
+                    first_bad.append(name)
+                    break
+        return _hook
+
+    hooks.append(raw_model.vision_stem.register_forward_hook(_make_hook("vision_stem")))
+    hooks.append(raw_model.engram.register_forward_hook(_make_hook("engram")))
+    for i, b in enumerate(raw_model.prelude):
+        hooks.append(b.register_forward_hook(_make_hook(f"prelude[{i}]")))
+    for i, b in enumerate(raw_model.loop_core):
+        hooks.append(b.register_forward_hook(_make_hook(f"loop_core[{i}]")))
+    for i, c in enumerate(raw_model.cross_pass_controllers):
+        hooks.append(c.register_forward_hook(_make_hook(f"cross_pass[{i}]")))
+    hooks.append(raw_model.mor_router.register_forward_hook(_make_hook("mor_router")))
+    for i, b in enumerate(raw_model.coda):
+        hooks.append(b.register_forward_hook(_make_hook(f"coda[{i}]")))
+
+    try:
+        with torch.no_grad():
+            s_out = raw_model(input_ids[:1], images=images[:1], hard_exit=False)
+        parts.append(f"single_gpu_logits_ok={bool(torch.isfinite(s_out.logits).all())}")
+        parts.append(f"single_gpu_loops_ok={bool(torch.isfinite(s_out.expected_loops).all())}")
+        parts.append(f"first_bad_module={first_bad[0] if first_bad else 'none'}")
+    except Exception as exc:
+        parts.append(f"single_gpu_diag_err={exc}")
+    finally:
+        for h in hooks:
+            h.remove()
+    return ", ".join(parts)
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
@@ -640,11 +690,12 @@ def main() -> None:
                     if not torch.isfinite(loss):
                         t_ok = True if teacher_logits is None else bool(torch.isfinite(teacher_logits).all())
                         th_ok = True if teacher_hidden is None else bool(torch.isfinite(teacher_hidden).all())
+                        diag = _diagnose_nan(raw_model, input_ids, images)
                         raise RuntimeError(
                             f"Non-finite loss at step {step}: "
                             f"teacher_logits_ok={t_ok}, teacher_hidden_ok={th_ok}, "
                             f"student_logits_ok={bool(torch.isfinite(out.logits).all())}, "
-                            f"expected_loops_ok={bool(torch.isfinite(out.expected_loops).all())}"
+                            f"expected_loops_ok={bool(torch.isfinite(out.expected_loops).all())} | {diag}"
                         )
                     scaled_loss = loss / float(args.grad_accum)
 
