@@ -17,7 +17,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
-distill = ["transformers>=4.49.0", "accelerate>=1.0.0"]
+distill = [
+    "transformers>=4.49.0",
+    "accelerate>=1.0.0",
+    "datasets>=2.20.0",
+    "torchvision>=0.18.0",
+    "num2words>=0.5.12",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -10,7 +10,7 @@ In a Kaggle Notebook (Accelerator: **GPU T4 x2** or **P100** or **L4**):
 # Cell 1: Clone Oculi and install dependencies
 !git clone https://github.com/rezhox/oculi.git
 %cd oculi
-!pip install -q einops transformers accelerate datasets pillow torchvision
+!pip install -q einops transformers accelerate datasets pillow torchvision num2words
 ```
 
 ```bash
@@ -26,6 +26,7 @@ In a Kaggle Notebook (Accelerator: **GPU T4 x2** or **P100** or **L4**):
   --grad-accum 4 \
   --image-size 256 \
   --text-len 128 \
+  --grad-checkpoint \
   --save-every 200 \
   --max-minutes 500 \
   --resume auto

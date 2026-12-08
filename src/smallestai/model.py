@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .attention import HybridBlock
 from .config import ModelConfig
@@ -175,6 +176,23 @@ class SmallestVisionModel(nn.Module):
         pos_tyx = torch.cat([vis_pos, text_pos], dim=1)
         return seq, pos_tyx, grid_hw, vision_span
 
+    def _run_block(
+        self,
+        block: HybridBlock,
+        streams: torch.Tensor,
+        pos_tyx: torch.Tensor,
+        active_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.cfg.use_grad_checkpoint and self.training and torch.is_grad_enabled():
+            return grad_checkpoint(
+                lambda s, p, m: block(s, pos_tyx=p, rope=self.rope, active_mask=m),
+                streams,
+                pos_tyx,
+                active_mask,
+                use_reentrant=False,
+            )
+        return block(streams, pos_tyx=pos_tyx, rope=self.rope, active_mask=active_mask)
+
     def _run_looped_core(
         self,
         streams_anchor: torch.Tensor,
@@ -204,10 +222,10 @@ class SmallestVisionModel(nn.Module):
             for l_idx, block in enumerate(self.loop_core):
                 if pass_idx > 0 and prev_layer_states is not None:
                     curr = self.cross_pass_controllers[l_idx](curr, prev_layer_states[l_idx])
-                curr = block(
+                curr = self._run_block(
+                    block,
                     curr,
-                    pos_tyx=pos_tyx,
-                    rope=self.rope,
+                    pos_tyx,
                     active_mask=active_mask if hard_exit else None,
                 )
                 curr_layer_states.append(curr)
@@ -258,7 +276,7 @@ class SmallestVisionModel(nn.Module):
 
         # 1. Prelude (runs once)
         for block in self.prelude:
-            streams = block(streams, pos_tyx=pos_tyx, rope=self.rope)
+            streams = self._run_block(block, streams, pos_tyx)
 
         # 2. Inkling-2 Looped Core + MoR Foveated Adaptive Halting
         streams, expected_loops, halt_probs = self._run_looped_core(
@@ -267,7 +285,7 @@ class SmallestVisionModel(nn.Module):
 
         # 3. Coda (runs once)
         for block in self.coda:
-            streams = block(streams, pos_tyx=pos_tyx, rope=self.rope)
+            streams = self._run_block(block, streams, pos_tyx)
 
         hidden = self.final_norm(streams.mean(dim=2))
         logits = F.linear(F.linear(hidden, self.emb_up.weight.t()), self.tok_emb.weight)

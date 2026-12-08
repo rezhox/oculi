@@ -10,14 +10,23 @@ from .config import DistillConfig, ModelConfig
 from .model import ModelOutput
 
 
-def linear_cka_loss(student_h: torch.Tensor, teacher_h: torch.Tensor) -> torch.Tensor:
+def linear_cka_loss(
+    student_h: torch.Tensor,
+    teacher_h: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Principal Geometry Alignment via Linear CKA across mismatched hidden widths.
 
     student_h: (B, L, D_s), teacher_h: (B, L, D_t).
-    Compares centered N x N Gram matrices so D_s and D_t need not match.
+    Compares centered Gram/covariance matrices so D_s and D_t need not match.
     """
     s = student_h.reshape(-1, student_h.size(-1)).float()
     t = teacher_h.reshape(-1, teacher_h.size(-1)).float()
+    if mask is not None:
+        m = mask.reshape(-1).bool()
+        if m.sum() >= 2:
+            s = s[m]
+            t = t[m]
 
     s = s - s.mean(dim=0, keepdim=True)
     t = t - t.mean(dim=0, keepdim=True)
@@ -98,7 +107,7 @@ class DistillationLoss(nn.Module):
             metrics["kl"] = float(kl.detach())
 
         if teacher_hidden is not None:
-            cka = linear_cka_loss(student_text_hidden, teacher_hidden)
+            cka = linear_cka_loss(student_text_hidden, teacher_hidden, mask=valid_mask)
             total = total + self.cfg.cka_weight * cka
             metrics["cka"] = float(cka.detach())
 

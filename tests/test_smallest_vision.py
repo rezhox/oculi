@@ -214,3 +214,50 @@ def test_56m_cpu_smoke_step_and_checkpoint_resume(tmp_path: Path) -> None:
         # Confirm model2 outputs match model outputs identically after step 1
         out1_after = model(input_ids, images=images, hard_exit=False)
         assert torch.allclose(out1_after.logits, out2.logits, atol=1e-6)
+
+
+def test_grad_checkpoint_and_aligned_teacher_inputs() -> None:
+    import sys
+    from pathlib import Path
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from kaggle_train import build_aligned_teacher_inputs
+
+    cfg = ModelConfig.preset_32m()
+    cfg.use_grad_checkpoint = True
+    model = SmallestVisionModel(cfg)
+    images = torch.rand(1, 3, 48, 48)
+    input_ids = torch.randint(0, cfg.vocab_size, (1, 8))
+    target_ids = torch.randint(0, cfg.vocab_size, (1, 8))
+
+    out = model(input_ids, images=images, hard_exit=False)
+    loss, _ = DistillationLoss(cfg, DistillConfig())(out, target_ids)
+    loss.backward()
+    assert model.tok_emb.weight.grad is not None
+
+    class _MockProcessor:
+        def apply_chat_template(self, *_args, **_kwargs) -> str:
+            return "<image>"
+
+        def __call__(self, images, text, **_kwargs):
+            bsz = len(images)
+            return {
+                "input_ids": torch.full((bsz, 10), 99, dtype=torch.long),
+                "attention_mask": torch.ones((bsz, 10), dtype=torch.long),
+                "pixel_values": torch.zeros((bsz, 1, 3, 48, 48)),
+            }
+
+    text_mask = torch.ones_like(input_ids)
+    t_in = build_aligned_teacher_inputs(
+        _MockProcessor(),
+        [images[0]],
+        input_ids,
+        text_mask,
+        device=torch.device("cpu"),
+    )
+    # 10 image prefix tokens preserved + 8 exact student text tokens appended
+    assert t_in["input_ids"].shape == (1, 18)
+    assert torch.equal(t_in["input_ids"][:, -8:], input_ids)
+    assert "pixel_values" in t_in

@@ -9,7 +9,7 @@
 ```bash
 git clone https://github.com/rezhox/oculi.git
 cd oculi
-pip install -q einops transformers accelerate datasets pillow torchvision
+pip install -q einops transformers accelerate datasets pillow torchvision num2words
 python scripts/kaggle_train.py \
   --preset 56m \
   --mode hf \
@@ -19,6 +19,7 @@ python scripts/kaggle_train.py \
   --total-steps 10000 \
   --batch-size 4 \
   --grad-accum 4 \
+  --grad-checkpoint \
   --save-every 200 \
   --max-minutes 500 \
   --resume auto

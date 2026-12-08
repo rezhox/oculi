@@ -52,6 +52,7 @@ class ModelConfig:
     mor_halt_threshold: float = 0.5
     rope_theta: float = 10000.0
     dropout: float = 0.0
+    use_grad_checkpoint: bool = False
 
     @property
     def head_dim(self) -> int:

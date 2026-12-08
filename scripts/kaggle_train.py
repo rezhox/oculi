@@ -152,11 +152,80 @@ def build_hf_stream(
                     return_tensors="pt",
                 )
                 input_ids = enc["input_ids"].to(device)
+                attn_mask = enc["attention_mask"].to(device)
                 target_ids = torch.roll(input_ids, shifts=-1, dims=1)
                 target_ids[:, -1] = -100
                 target_ids[target_ids == pad_id] = -100
-                yield torch.stack(imgs_t, dim=0).to(device), input_ids, target_ids, pil_imgs, texts
+                yield (
+                    torch.stack(imgs_t, dim=0).to(device),
+                    input_ids,
+                    attn_mask,
+                    target_ids,
+                    pil_imgs,
+                )
                 imgs_t, pil_imgs, texts = [], [], []
+
+
+def check_hf_dependencies(need_teacher: bool) -> None:
+    """Fail fast with exact pip install hint before downloading weights."""
+    required = ["transformers", "datasets", "torchvision"]
+    if need_teacher:
+        required.append("num2words")
+    missing = []
+    for mod in required:
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    if missing:
+        raise ImportError(
+            f"Missing required packages for --mode hf: {', '.join(missing)}. "
+            f"Install with: pip install -q {' '.join(missing)}"
+        )
+
+
+def build_aligned_teacher_inputs(
+    processor: object,
+    pil_imgs: list,
+    text_input_ids: torch.Tensor,
+    text_attn_mask: torch.Tensor,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Build teacher multimodal inputs so <image> tokens are preserved and text tokens align 1:1."""
+    if hasattr(processor, "apply_chat_template"):
+        try:
+            img_prompt = processor.apply_chat_template(
+                [{"role": "user", "content": [{"type": "image"}]}],
+                add_generation_prompt=False,
+                tokenize=False,
+            )
+        except Exception:
+            img_prompt = "<image>"
+    else:
+        img_prompt = "<image>"
+
+    img_inputs = processor(
+        images=pil_imgs,
+        text=[img_prompt] * len(pil_imgs),
+        padding=True,
+        truncation=False,
+        return_tensors="pt",
+    )
+
+    prefix_ids = img_inputs["input_ids"].to(device)
+    prefix_mask = img_inputs.get("attention_mask", torch.ones_like(prefix_ids)).to(device)
+
+    full_ids = torch.cat([prefix_ids, text_input_ids.to(device)], dim=1)
+    full_mask = torch.cat([prefix_mask, text_attn_mask.to(device)], dim=1)
+
+    model_inputs: dict[str, torch.Tensor] = {
+        "input_ids": full_ids,
+        "attention_mask": full_mask,
+    }
+    for k, v in img_inputs.items():
+        if k not in ("input_ids", "attention_mask") and isinstance(v, torch.Tensor):
+            model_inputs[k] = v.to(device)
+    return model_inputs
 
 
 def load_hf_teacher(teacher_id: str, device: torch.device, amp_dtype: torch.dtype):
@@ -167,8 +236,7 @@ def load_hf_teacher(teacher_id: str, device: torch.device, amp_dtype: torch.dtyp
     teacher = AutoModelForImageTextToText.from_pretrained(
         teacher_id,
         torch_dtype=amp_dtype if device.type == "cuda" else torch.float32,
-        device_map="auto" if device.type == "cuda" else None,
-    ).eval()
+    ).to(device).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
     return teacher, processor
@@ -204,6 +272,7 @@ def main() -> None:
     parser.add_argument("--text-len", type=int, default=128)
     parser.add_argument("--image-size", type=int, default=256)
     parser.add_argument("--bitlinear", action="store_true")
+    parser.add_argument("--grad-checkpoint", action="store_true", help="Save activation VRAM on T4/P100")
 
     parser.add_argument("--muon-lr", type=float, default=0.02)
     parser.add_argument("--adamw-lr", type=float, default=3e-4)
@@ -222,6 +291,7 @@ def main() -> None:
 
     cfg = ModelConfig.preset_56m() if args.preset == "56m" else ModelConfig.preset_32m()
     cfg.use_bitlinear = args.bitlinear
+    cfg.use_grad_checkpoint = args.grad_checkpoint
     dcfg = DistillConfig(
         total_steps=args.total_steps,
         batch_size=args.batch_size,
@@ -261,6 +331,7 @@ def main() -> None:
 
     teacher = None
     if args.mode == "hf":
+        check_hf_dependencies(need_teacher=(args.teacher.lower() != "none"))
         if args.teacher.lower() != "none":
             teacher, processor = load_hf_teacher(args.teacher, device, amp_dtype)
         else:
@@ -345,30 +416,26 @@ def main() -> None:
         for _ in range(args.grad_accum):
             batch = next(batch_iter)
             if args.mode == "hf":
-                images, input_ids, target_ids, pil_imgs, texts = batch
+                images, input_ids, text_attn_mask, target_ids, pil_imgs = batch
             else:
                 images, input_ids, target_ids = batch
+                text_attn_mask = None
 
             teacher_logits = None
             teacher_hidden = None
             if teacher is not None:
                 with torch.no_grad():
-                    try:
-                        t_inputs = processor(
-                            images=pil_imgs,
-                            text=texts,
-                            padding=True,
-                            truncation=True,
-                            max_length=args.text_len,
-                            return_tensors="pt",
-                        ).to(teacher.device)
-                        t_out = teacher(**t_inputs, output_hidden_states=True)
-                    except Exception:
-                        t_out = teacher(input_ids=input_ids.to(teacher.device), output_hidden_states=True)
-                    # Align suffix with student text_len
+                    t_inputs = build_aligned_teacher_inputs(
+                        processor,
+                        pil_imgs,
+                        input_ids,
+                        text_attn_mask,
+                        device,
+                    )
+                    t_out = teacher(**t_inputs, output_hidden_states=True)
                     t_len = input_ids.size(1)
-                    teacher_logits = t_out.logits[:, -t_len:, :].to(device)
-                    teacher_hidden = t_out.hidden_states[-1][:, -t_len:, :].to(device)
+                    teacher_logits = t_out.logits[:, -t_len:, :]
+                    teacher_hidden = t_out.hidden_states[-1][:, -t_len:, :]
 
             amp_ctx = (
                 torch.amp.autocast("cuda", dtype=amp_dtype)
