@@ -86,8 +86,8 @@ class GatedDeltaNet2(nn.Module):
         k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).transpose(1, 2)
         v = v.float().transpose(1, 2)
 
-        g = torch.sigmoid(self.alpha_proj(x).float()).transpose(1, 2)     # (B, H, L)
-        beta = torch.sigmoid(self.beta_proj(x).float()).transpose(1, 2)   # (B, H, L)
+        g = 0.995 * torch.sigmoid(self.alpha_proj(x).float()).transpose(1, 2)  # (B, H, L)
+        beta = torch.sigmoid(self.beta_proj(x).float()).transpose(1, 2)        # (B, H, L)
 
         pad_len = (c_size - (seq_len % c_size)) % c_size
         if pad_len > 0:
@@ -122,18 +122,8 @@ class GatedDeltaNet2(nn.Module):
         rhs_u = beta_c.unsqueeze(-1) * v_c
         rhs_w = (beta_c * torch.exp(gamma)).unsqueeze(-1) * k_c
         rhs = torch.cat([rhs_u, rhs_w], dim=-1)
-        # Exact nilpotent Neumann doubling for strictly lower-triangular A (A^C == 0):
-        # (I + A)^{-1} = (I - A)(I + A^2)(I + A^4)... — pure matmul, DataParallel thread-safe
-        inv_ia = eye - a_mat
-        if c_size > 1:
-            a_pow = torch.matmul(a_mat, a_mat)
-            step = 2
-            while step < c_size:
-                inv_ia = torch.matmul(inv_ia, eye + a_pow)
-                step *= 2
-                if step < c_size:
-                    a_pow = torch.matmul(a_pow, a_pow)
-        solved = torch.matmul(inv_ia, rhs)
+        # Direct triangular forward substitution (avoids A^16 = 10^8 catastrophic cancellation when g,beta -> 1)
+        solved = torch.linalg.solve_triangular(eye + a_mat, rhs, upper=False, unitriangular=True)
         u_all, w_all = solved.split(self.head_dim, dim=-1)
 
         # Intra-chunk causal attention weights (precomputed in parallel across all chunks)
@@ -163,8 +153,8 @@ class GatedDeltaNet2(nn.Module):
             state = state * chunk_decay[:, :, idx] + torch.matmul(v_new.transpose(-1, -2), k_scaled)
 
         out = torch.cat(out_chunks, dim=2)[:, :, :seq_len, :]
-        out = out.transpose(1, 2).to(x.dtype)  # (B, L, H, D_h)
-        out = self.head_norm(out).reshape(bsz, seq_len, self.d_model)
+        out = out.transpose(1, 2)  # (B, L, H, D_h) in float32
+        out = self.head_norm(out).to(x.dtype).reshape(bsz, seq_len, self.d_model)
         out = out * torch.sigmoid(self.out_gate(x))
         return self.o_proj(out)
 

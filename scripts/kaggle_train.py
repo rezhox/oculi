@@ -590,6 +590,10 @@ def main() -> None:
         print(f"Saved checkpoint: {latest} & {step_ckpt} (best_loss={best_loss:.4f})")
 
     raw_model.train()
+    if device.type == "cuda":
+        # Warm up cuSOLVER/MAGMA triangular solver once on main thread before training
+        _eye = torch.eye(2, device=device, dtype=torch.float32)
+        torch.linalg.solve_triangular(_eye, _eye, upper=False, unitriangular=True)
     last_loss_val = best_loss
     last_preview_img = None
     last_preview_loops = None
