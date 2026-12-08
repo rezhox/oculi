@@ -122,7 +122,18 @@ class GatedDeltaNet2(nn.Module):
         rhs_u = beta_c.unsqueeze(-1) * v_c
         rhs_w = (beta_c * torch.exp(gamma)).unsqueeze(-1) * k_c
         rhs = torch.cat([rhs_u, rhs_w], dim=-1)
-        solved = torch.linalg.solve_triangular(eye + a_mat, rhs, upper=False, unitriangular=True)
+        # Exact nilpotent Neumann doubling for strictly lower-triangular A (A^C == 0):
+        # (I + A)^{-1} = (I - A)(I + A^2)(I + A^4)... — pure matmul, DataParallel thread-safe
+        inv_ia = eye - a_mat
+        if c_size > 1:
+            a_pow = torch.matmul(a_mat, a_mat)
+            step = 2
+            while step < c_size:
+                inv_ia = torch.matmul(inv_ia, eye + a_pow)
+                step *= 2
+                if step < c_size:
+                    a_pow = torch.matmul(a_pow, a_pow)
+        solved = torch.matmul(inv_ia, rhs)
         u_all, w_all = solved.split(self.head_dim, dim=-1)
 
         # Intra-chunk causal attention weights (precomputed in parallel across all chunks)
