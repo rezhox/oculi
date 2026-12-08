@@ -17,8 +17,8 @@ python scripts/kaggle_train.py \
   --dataset HuggingFaceM4/the_cauldron \
   --dataset-config docvqa \
   --total-steps 10000 \
-  --batch-size 4 \
-  --grad-accum 2 \
+  --batch-size 10 \
+  --grad-accum 1 \
   --save-every 200 \
   --max-minutes 500 \
   --resume auto

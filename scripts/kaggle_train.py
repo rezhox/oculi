@@ -326,6 +326,12 @@ def main() -> None:
     parser.add_argument("--image-size", type=int, default=256)
     parser.add_argument("--bitlinear", action="store_true")
     parser.add_argument("--grad-checkpoint", action="store_true", help="Save activation VRAM on T4/P100")
+    parser.add_argument(
+        "--multi-gpu",
+        choices=["ddp", "pipeline", "single"],
+        default="ddp",
+        help="ddp: auto-spawn parallel DDP across all GPUs; pipeline: split student/teacher; single: cuda:0 only",
+    )
 
     parser.add_argument("--muon-lr", type=float, default=0.02)
     parser.add_argument("--adamw-lr", type=float, default=3e-4)
@@ -338,6 +344,23 @@ def main() -> None:
     args = parser.parse_args()
 
     is_ddp = "LOCAL_RANK" in os.environ and torch.cuda.is_available()
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if not is_ddp and args.multi_gpu == "ddp" and n_gpus >= 2:
+        # Auto-launch parallel DDP workers across all GPUs so both T4s run simultaneously at full utilization
+        os.environ["PYTHONUNBUFFERED"] = "1"
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc_per_node={n_gpus}",
+            str(Path(__file__).resolve()),
+            *sys.argv[1:],
+        ]
+        print(f"Detected {n_gpus} GPUs — launching parallel DDP across all {n_gpus} GPUs...")
+        os.execvp(sys.executable, cmd)
+
     if is_ddp:
         dist.init_process_group(backend="nccl")
         local_rank = int(os.environ["LOCAL_RANK"])
@@ -350,10 +373,9 @@ def main() -> None:
         rank = 0
         world_size = 1
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        # Dual-GPU auto-pipeline on T4x2: Student on cuda:0, Teacher on cuda:1
         teacher_device = (
             torch.device("cuda:1")
-            if (torch.cuda.is_available() and torch.cuda.device_count() >= 2 and args.teacher.lower() != "none")
+            if (args.multi_gpu == "pipeline" and n_gpus >= 2 and args.teacher.lower() != "none")
             else device
         )
 
@@ -425,7 +447,16 @@ def main() -> None:
     if args.mode == "hf":
         check_hf_dependencies(need_teacher=(args.teacher.lower() != "none"))
         if args.teacher.lower() != "none":
-            teacher, processor = load_hf_teacher(args.teacher, teacher_device, amp_dtype)
+            if is_ddp:
+                # Download/cache on rank 0 first so rank 1 loads cleanly from local HF cache
+                if is_main:
+                    teacher, processor = load_hf_teacher(args.teacher, teacher_device, amp_dtype)
+                dist.barrier()
+                if not is_main:
+                    teacher, processor = load_hf_teacher(args.teacher, teacher_device, amp_dtype)
+                dist.barrier()
+            else:
+                teacher, processor = load_hf_teacher(args.teacher, teacher_device, amp_dtype)
         else:
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M-Instruct")
@@ -574,6 +605,10 @@ def main() -> None:
                 p.grad is not None and not torch.isfinite(p.grad).all()
                 for p in optimizer.muon_params
             )
+            if is_ddp:
+                nf_t = torch.tensor([1 if has_nonfinite else 0], device=device)
+                dist.all_reduce(nf_t, op=dist.ReduceOp.MAX)
+                has_nonfinite = bool(nf_t.item())
             old_scale = scaler.get_scale()
             scaler.step(optimizer.adamw)
             scaler.update()
