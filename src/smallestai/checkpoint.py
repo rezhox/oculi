@@ -32,9 +32,14 @@ def _restore_rng_state(state: dict | None) -> None:
     if "numpy" in state:
         np.random.set_state(state["numpy"])
     if "torch_cpu" in state:
-        torch.set_rng_state(state["torch_cpu"])
+        torch.set_rng_state(state["torch_cpu"].detach().cpu().to(torch.uint8))
     if "torch_cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["torch_cuda"])
+        cuda_states = [s.detach().cpu().to(torch.uint8) for s in state["torch_cuda"]]
+        n_devs = torch.cuda.device_count()
+        if len(cuda_states) == n_devs:
+            torch.cuda.set_rng_state_all(cuda_states)
+        elif cuda_states:
+            torch.cuda.set_rng_state(cuda_states[0], device=torch.cuda.current_device())
 
 
 def save_checkpoint(
@@ -102,7 +107,8 @@ def load_checkpoint(
     restore_rng: bool = True,
 ) -> tuple[int, float, dict]:
     """Load model, optimizer, scaler, and RNG states from a checkpoint file."""
-    ckpt = torch.load(Path(path), map_location=map_location, weights_only=False)
+    del map_location  # Load onto CPU first to keep RNG states on CPU and avoid CUDA OOM spikes
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
     model.load_state_dict(ckpt["model"])
     if optimizer is not None and "optimizer" in ckpt:
         optimizer.load_state_dict(ckpt["optimizer"])
