@@ -18,8 +18,7 @@ python scripts/kaggle_train.py \
   --dataset-config docvqa \
   --total-steps 10000 \
   --batch-size 4 \
-  --grad-accum 4 \
-  --grad-checkpoint \
+  --grad-accum 2 \
   --save-every 200 \
   --max-minutes 500 \
   --resume auto

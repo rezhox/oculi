@@ -18,13 +18,17 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import signal
 import sys
+import threading
 import time
 from typing import Iterator
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 # Allow running directly as `python scripts/kaggle_train.py` without editable install
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +109,9 @@ def build_hf_stream(
     text_len: int,
     image_size: int,
     device: torch.device,
-) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, list]]:
+    rank: int = 0,
+    world_size: int = 1,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list]]:
     """Stream image+text QA examples from Hugging Face datasets."""
     from datasets import load_dataset
     from PIL import Image
@@ -134,36 +140,57 @@ def build_hf_stream(
             img = img.convert("RGB").resize((image_size, image_size))
         return img, text
 
+    def _raw_iter() -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list]]:
+        while True:
+            imgs_t, pil_imgs, texts = [], [], []
+            for idx, row in enumerate(ds):
+                if world_size > 1 and (idx % world_size) != rank:
+                    continue
+                img, text = extract_pair(row)
+                if img is None:
+                    continue
+                imgs_t.append(TF.to_tensor(img))
+                pil_imgs.append(img)
+                texts.append(text)
+                if len(imgs_t) == batch_size:
+                    enc = tokenizer(
+                        texts,
+                        truncation=True,
+                        max_length=text_len,
+                        padding="max_length",
+                        return_tensors="pt",
+                    )
+                    input_ids = enc["input_ids"]
+                    attn_mask = enc["attention_mask"]
+                    target_ids = torch.roll(input_ids, shifts=-1, dims=1)
+                    target_ids[:, -1] = -100
+                    target_ids[target_ids == pad_id] = -100
+                    yield (
+                        torch.stack(imgs_t, dim=0),
+                        input_ids,
+                        attn_mask,
+                        target_ids,
+                        pil_imgs,
+                    )
+                    imgs_t, pil_imgs, texts = [], [], []
+
+    # Background prefetch so HF image downloading overlaps with GPU training
+    q: queue.Queue = queue.Queue(maxsize=4)
+
+    def _producer() -> None:
+        for item in _raw_iter():
+            q.put(item)
+
+    threading.Thread(target=_producer, daemon=True).start()
     while True:
-        imgs_t, pil_imgs, texts = [], [], []
-        for row in ds:
-            img, text = extract_pair(row)
-            if img is None:
-                continue
-            imgs_t.append(TF.to_tensor(img))
-            pil_imgs.append(img)
-            texts.append(text)
-            if len(imgs_t) == batch_size:
-                enc = tokenizer(
-                    texts,
-                    truncation=True,
-                    max_length=text_len,
-                    padding="max_length",
-                    return_tensors="pt",
-                )
-                input_ids = enc["input_ids"].to(device)
-                attn_mask = enc["attention_mask"].to(device)
-                target_ids = torch.roll(input_ids, shifts=-1, dims=1)
-                target_ids[:, -1] = -100
-                target_ids[target_ids == pad_id] = -100
-                yield (
-                    torch.stack(imgs_t, dim=0).to(device),
-                    input_ids,
-                    attn_mask,
-                    target_ids,
-                    pil_imgs,
-                )
-                imgs_t, pil_imgs, texts = [], [], []
+        imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs = q.get()
+        yield (
+            imgs_cpu.to(device, non_blocking=True),
+            ids_cpu.to(device, non_blocking=True),
+            mask_cpu.to(device, non_blocking=True),
+            tgt_cpu.to(device, non_blocking=True),
+            pil_imgs,
+        )
 
 
 def check_hf_dependencies(need_teacher: bool) -> None:
@@ -247,6 +274,10 @@ def load_hf_teacher(teacher_id: str, device: torch.device, amp_dtype: torch.dtyp
 
     print(f"Loading HF teacher: {teacher_id}")
     processor = AutoProcessor.from_pretrained(teacher_id)
+    # Disable multi-crop splitting so SmolVLM2 encodes 1 frame per image instead of 5-17 tiles
+    img_proc = getattr(processor, "image_processor", None)
+    if img_proc is not None and hasattr(img_proc, "do_image_splitting"):
+        img_proc.do_image_splitting = False
     target_dtype = amp_dtype if device.type == "cuda" else torch.float32
     try:
         teacher = AutoModelForImageTextToText.from_pretrained(
@@ -306,7 +337,27 @@ def main() -> None:
     parser.add_argument("--max-minutes", type=float, default=500.0, help="Graceful stop before Kaggle timeout")
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    is_ddp = "LOCAL_RANK" in os.environ and torch.cuda.is_available()
+    if is_ddp:
+        dist.init_process_group(backend="nccl")
+        local_rank = int(os.environ["LOCAL_RANK"])
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+        teacher_device = device
+    else:
+        rank = 0
+        world_size = 1
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        # Dual-GPU auto-pipeline on T4x2: Student on cuda:0, Teacher on cuda:1
+        teacher_device = (
+            torch.device("cuda:1")
+            if (torch.cuda.is_available() and torch.cuda.device_count() >= 2 and args.teacher.lower() != "none")
+            else device
+        )
+
+    is_main = rank == 0
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
@@ -323,12 +374,15 @@ def main() -> None:
     )
 
     ckpt_dir = Path(args.checkpoint_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if is_ddp:
+        dist.barrier()
     stopper = StopRequested()
 
-    model = SmallestVisionModel(cfg).to(device)
+    raw_model = SmallestVisionModel(cfg).to(device)
     optimizer = MuonAdamWHybrid(
-        model,
+        raw_model,
         muon_lr=dcfg.muon_lr,
         adamw_lr=dcfg.adamw_lr,
         weight_decay=dcfg.weight_decay,
@@ -341,21 +395,37 @@ def main() -> None:
     if resume_path is not None:
         start_step, best_loss, _ = load_checkpoint(
             resume_path,
-            model=model,
+            model=raw_model,
             optimizer=optimizer,
             scaler=scaler if scaler.is_enabled() else None,
             map_location=device,
             restore_rng=True,
         )
-        print(f"Resumed from {resume_path} at step={start_step}, best_loss={best_loss:.4f}")
-    else:
-        print(f"Starting fresh training for {cfg.name} on {device} (saving to {ckpt_dir})")
+        if is_main:
+            print(f"Resumed from {resume_path} at step={start_step}, best_loss={best_loss:.4f}")
+    elif is_main:
+        gpu_desc = (
+            f"DDP world_size={world_size} (rank0 on {device})"
+            if is_ddp
+            else (
+                f"Dual-GPU pipeline: Student on {device} | Teacher on {teacher_device}"
+                if teacher_device != device
+                else f"{device}"
+            )
+        )
+        print(f"Starting fresh training for {cfg.name} on {gpu_desc} (saving to {ckpt_dir})")
+
+    model: torch.nn.Module = (
+        DDP(raw_model, device_ids=[local_rank], find_unused_parameters=True)
+        if is_ddp
+        else raw_model
+    )
 
     teacher = None
     if args.mode == "hf":
         check_hf_dependencies(need_teacher=(args.teacher.lower() != "none"))
         if args.teacher.lower() != "none":
-            teacher, processor = load_hf_teacher(args.teacher, device, amp_dtype)
+            teacher, processor = load_hf_teacher(args.teacher, teacher_device, amp_dtype)
         else:
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M-Instruct")
@@ -368,6 +438,8 @@ def main() -> None:
             args.text_len,
             args.image_size,
             device,
+            rank=rank,
+            world_size=world_size,
         )
     else:
         batch_iter = synthetic_batch_iterator(
@@ -379,12 +451,14 @@ def main() -> None:
 
     def persist(step_num: int, current_loss: float, preview_img: torch.Tensor | None, preview_loops: torch.Tensor | None) -> None:
         nonlocal best_loss
+        if not is_main:
+            return
         is_best = current_loss < best_loss
         if is_best:
             best_loss = current_loss
         latest = save_checkpoint(
             ckpt_dir / "latest.pt",
-            model=model,
+            model=raw_model,
             optimizer=optimizer,
             step=step_num,
             best_val_loss=best_loss,
@@ -394,7 +468,7 @@ def main() -> None:
         )
         step_ckpt = save_checkpoint(
             ckpt_dir / f"step_{step_num:06d}.pt",
-            model=model,
+            model=raw_model,
             optimizer=optimizer,
             step=step_num,
             best_val_loss=best_loss,
@@ -406,7 +480,7 @@ def main() -> None:
         if is_best:
             save_checkpoint(
                 ckpt_dir / "best.pt",
-                model=model,
+                model=raw_model,
                 optimizer=optimizer,
                 step=step_num,
                 best_val_loss=best_loss,
@@ -458,13 +532,13 @@ def main() -> None:
                         pil_imgs,
                         input_ids,
                         text_attn_mask,
-                        device,
+                        teacher_device,
                         model_dtype=teacher_dtype,
                     )
                     t_out = teacher(**t_inputs, output_hidden_states=True)
                     t_len = input_ids.size(1)
-                    teacher_logits = t_out.logits[:, -t_len:, :]
-                    teacher_hidden = t_out.hidden_states[-1][:, -t_len:, :]
+                    teacher_logits = t_out.logits[:, -t_len:, :].to(device, non_blocking=True)
+                    teacher_hidden = t_out.hidden_states[-1][:, -t_len:, :].to(device, non_blocking=True)
 
             with amp_ctx:
                 out = model(input_ids, images=images, hard_exit=False)
@@ -493,7 +567,7 @@ def main() -> None:
                     p.grad.mul_(inv_scale)
             scaler.unscale_(optimizer.adamw)
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), dcfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), dcfg.grad_clip)
 
         if scaler.is_enabled():
             has_nonfinite = any(
@@ -517,7 +591,7 @@ def main() -> None:
         last_loss_val = accum_metrics["total"]
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
-        if step % args.log_every == 0 or step == start_step + 1:
+        if is_main and (step % args.log_every == 0 or step == start_step + 1):
             row = {"step": step, "lr_mult": lr_mult, "ms": round(dt_ms, 1), **accum_metrics}
             with metrics_file.open("a") as f:
                 f.write(json.dumps(row) + "\n")
@@ -529,12 +603,26 @@ def main() -> None:
 
         elapsed_min = (time.monotonic() - session_start) / 60.0
         time_limit_hit = args.max_minutes > 0 and elapsed_min >= args.max_minutes
-        if step % args.save_every == 0 or step == args.total_steps or stopper.triggered or time_limit_hit:
+        if is_ddp:
+            # Broadcast stop decision from rank 0 so all ranks exit cleanly together
+            stop_flag = torch.tensor([1 if (stopper.triggered or time_limit_hit) else 0], device=device)
+            dist.broadcast(stop_flag, src=0)
+            should_stop = bool(stop_flag.item())
+        else:
+            should_stop = stopper.triggered or time_limit_hit
+
+        if step % args.save_every == 0 or step == args.total_steps or should_stop:
+            if is_ddp:
+                dist.barrier()
             persist(step, last_loss_val, last_preview_img, last_preview_loops)
-            if stopper.triggered or time_limit_hit:
-                reason = "signal" if stopper.triggered else f"max-minutes ({args.max_minutes})"
-                print(f"Stopping cleanly due to {reason} at step {step}. Re-run with --resume auto to continue.")
+            if should_stop:
+                if is_main:
+                    reason = "signal" if stopper.triggered else f"max-minutes ({args.max_minutes})"
+                    print(f"Stopping cleanly due to {reason} at step {step}. Re-run with --resume auto to continue.")
                 break
+
+    if is_ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

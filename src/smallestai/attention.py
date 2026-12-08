@@ -34,18 +34,20 @@ class CausalShortConv(nn.Module):
 
 
 class GatedDeltaNet2(nn.Module):
-    """Gated DeltaNet-2 linear-time recurrent attention with decoupled erase/write gates.
+    """Chunk-parallel Gated DeltaNet-2 linear-time recurrent attention.
 
-    Maintains a fixed-size matrix state S in R^{D_h x D_h} per head:
-        S_t = S_{t-1} * alpha_t + beta_t * (v_t - (S_{t-1} * alpha_t) k_t) k_t^T
+    Uses the exact WY triangular representation per chunk (chunk_size=32) so
+    sequence length L executes in L/C chunk steps instead of L Python loop steps:
+        S_t = g_t * S_{t-1} + beta_t * (v_t - g_t * S_{t-1} k_t) k_t^T
         o_t = S_t q_t
     """
 
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, chunk_size: int = 32) -> None:
         super().__init__()
         self.d_model = cfg.d_model
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.head_dim
+        self.chunk_size = chunk_size
 
         self.q_proj = make_linear(cfg.d_model, cfg.d_model, use_bitlinear=cfg.use_bitlinear)
         self.k_proj = make_linear(cfg.d_model, cfg.d_model, use_bitlinear=cfg.use_bitlinear)
@@ -55,10 +57,10 @@ class GatedDeltaNet2(nn.Module):
         self.k_conv = CausalShortConv(cfg.d_model, kernel_size=4)
         self.v_conv = CausalShortConv(cfg.d_model, kernel_size=4)
 
-        # Decoupled channel-wise erase gate (alpha) and scalar write gate (beta)
-        self.alpha_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=True)
+        # Decoupled per-head retention gate (alpha/g) and write gate (beta)
+        self.alpha_proj = nn.Linear(cfg.d_model, cfg.n_heads, bias=True)
         self.beta_proj = nn.Linear(cfg.d_model, cfg.n_heads, bias=True)
-        # Bias alpha toward high retention (~0.9) at init
+        # Bias alpha toward high retention (~0.88) at init
         nn.init.constant_(self.alpha_proj.bias, 2.0)
         nn.init.zeros_(self.beta_proj.bias)
 
@@ -74,38 +76,83 @@ class GatedDeltaNet2(nn.Module):
     ) -> torch.Tensor:
         del pos_tyx, rope  # Linear recurrence relies on causal conv + gated decay
         bsz, seq_len, _ = x.shape
+        c_size = self.chunk_size
 
         q = self.q_conv(self.q_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
         k = self.k_conv(self.k_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
         v = self.v_conv(self.v_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
 
-        q = F.normalize(q, p=2, dim=-1)
-        k = F.normalize(k, p=2, dim=-1)
+        q = F.normalize(q, p=2, dim=-1).transpose(1, 2)  # (B, H, L, D_h)
+        k = F.normalize(k, p=2, dim=-1).transpose(1, 2)
+        v = v.transpose(1, 2)
 
-        alpha = torch.sigmoid(self.alpha_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
-        beta = torch.sigmoid(self.beta_proj(x)).view(bsz, seq_len, self.n_heads, 1)
+        g = torch.sigmoid(self.alpha_proj(x)).transpose(1, 2)     # (B, H, L)
+        beta = torch.sigmoid(self.beta_proj(x)).transpose(1, 2)   # (B, H, L)
+
+        pad_len = (c_size - (seq_len % c_size)) % c_size
+        if pad_len > 0:
+            q = F.pad(q, (0, 0, 0, pad_len))
+            k = F.pad(k, (0, 0, 0, pad_len))
+            v = F.pad(v, (0, 0, 0, pad_len))
+            beta = F.pad(beta, (0, pad_len), value=0.0)
+            g = F.pad(g, (0, pad_len), value=1.0)
+
+        n_chunks = (seq_len + pad_len) // c_size
+        q_c = q.reshape(bsz, self.n_heads, n_chunks, c_size, self.head_dim).float()
+        k_c = k.reshape(bsz, self.n_heads, n_chunks, c_size, self.head_dim).float()
+        v_c = v.reshape(bsz, self.n_heads, n_chunks, c_size, self.head_dim).float()
+        g_c = g.reshape(bsz, self.n_heads, n_chunks, c_size).float()
+        beta_c = beta.reshape(bsz, self.n_heads, n_chunks, c_size).float()
+
+        log_g = torch.log(g_c.clamp(min=1e-6))
+        gamma = torch.cumsum(log_g, dim=-1)  # (B, H, N, C)
+        decay_diff = (gamma.unsqueeze(-1) - gamma.unsqueeze(-2)).clamp(max=0.0)
+
+        tril_strict = torch.tril(
+            torch.ones((c_size, c_size), device=x.device, dtype=torch.bool), diagonal=-1
+        )
+        tril_causal = torch.tril(
+            torch.ones((c_size, c_size), device=x.device, dtype=torch.bool), diagonal=0
+        )
+        eye = torch.eye(c_size, device=x.device, dtype=torch.float32)
+
+        kk = torch.matmul(k_c, k_c.transpose(-1, -2))
+        a_mat = (beta_c.unsqueeze(-1) * torch.exp(decay_diff) * kk).masked_fill(~tril_strict, 0.0)
+
+        rhs_u = beta_c.unsqueeze(-1) * v_c
+        rhs_w = (beta_c * torch.exp(gamma)).unsqueeze(-1) * k_c
+        rhs = torch.cat([rhs_u, rhs_w], dim=-1)
+        solved = torch.linalg.solve_triangular(eye + a_mat, rhs, upper=False, unitriangular=True)
+        u_all, w_all = solved.split(self.head_dim, dim=-1)
+
+        # Intra-chunk causal attention weights (precomputed in parallel across all chunks)
+        qk = torch.matmul(q_c, k_c.transpose(-1, -2))
+        intra_attn = (qk * torch.exp(decay_diff)).masked_fill(~tril_causal, 0.0)
+        gamma_scale = torch.exp(gamma).unsqueeze(-1)
+        gamma_end = gamma[..., -1:]
+        k_decay = torch.exp((gamma_end - gamma).clamp(max=0.0)).unsqueeze(-1)
+        chunk_decay = torch.exp(gamma_end).unsqueeze(-1)
 
         state = torch.zeros(
             (bsz, self.n_heads, self.head_dim, self.head_dim),
             device=x.device,
-            dtype=x.dtype,
+            dtype=torch.float32,
         )
-        outputs = []
-        for t in range(seq_len):
-            q_t = q[:, t]
-            k_t = k[:, t]
-            v_t = v[:, t]
-            a_t = alpha[:, t].unsqueeze(-2)  # (B, H, 1, D_h)
-            b_t = beta[:, t]                 # (B, H, 1)
+        out_chunks = []
+        for idx in range(n_chunks):
+            u_i = u_all[:, :, idx]
+            w_i = w_all[:, :, idx]
+            v_new = u_i - torch.matmul(w_i, state.transpose(-1, -2))
 
-            state = state * a_t
-            v_old = torch.einsum("bhvk,bhk->bhv", state, k_t)
-            delta = b_t * (v_t - v_old)
-            state = state + torch.einsum("bhv,bhk->bhvk", delta, k_t)
-            o_t = torch.einsum("bhvk,bhk->bhv", state, q_t)
-            outputs.append(o_t)
+            inter = gamma_scale[:, :, idx] * torch.matmul(q_c[:, :, idx], state.transpose(-1, -2))
+            intra = torch.matmul(intra_attn[:, :, idx], v_new)
+            out_chunks.append(inter + intra)
 
-        out = torch.stack(outputs, dim=1)  # (B, L, H, D_h)
+            k_scaled = k_c[:, :, idx] * k_decay[:, :, idx]
+            state = state * chunk_decay[:, :, idx] + torch.matmul(v_new.transpose(-1, -2), k_scaled)
+
+        out = torch.cat(out_chunks, dim=2)[:, :, :seq_len, :]
+        out = out.transpose(1, 2).to(x.dtype)  # (B, L, H, D_h)
         out = self.head_norm(out).reshape(bsz, seq_len, self.d_model)
         out = out * torch.sigmoid(self.out_gate(x))
         return self.o_proj(out)

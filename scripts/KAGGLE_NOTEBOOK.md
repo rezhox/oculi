@@ -14,7 +14,7 @@ In a Kaggle Notebook (Accelerator: **GPU T4 x2** or **P100** or **L4**):
 ```
 
 ```bash
-# Cell 2: Run distillation from SmolVLM2-500M on DocVQA (auto-stops cleanly at 500 min)
+# Cell 2: Dual-GPU T4x2 training (automatically puts Student on GPU 0, Teacher on GPU 1!)
 !python scripts/kaggle_train.py \
   --preset 56m \
   --mode hf \
@@ -23,16 +23,15 @@ In a Kaggle Notebook (Accelerator: **GPU T4 x2** or **P100** or **L4**):
   --dataset-config docvqa \
   --total-steps 10000 \
   --batch-size 4 \
-  --grad-accum 4 \
+  --grad-accum 2 \
   --image-size 256 \
   --text-len 128 \
-  --grad-checkpoint \
   --save-every 200 \
   --max-minutes 500 \
   --resume auto
 ```
 
-*(Tip: If you want to save VRAM on a single 16 GB T4 and train directly from dataset labels first, pass `--teacher none`.)*
+*(Tip: You can also run full 2× DDP data-parallel across both T4 GPUs with `!torchrun --nproc_per_node=2 scripts/kaggle_train.py ...`, or skip the teacher via `--teacher none`.)*
 
 ## Session 2+: Resume From Where You Left Off
 
