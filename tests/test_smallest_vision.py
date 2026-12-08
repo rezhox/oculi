@@ -242,6 +242,8 @@ def test_grad_checkpoint_and_aligned_teacher_inputs() -> None:
             return "<image>"
 
         def __call__(self, images, text, **_kwargs):
+            # Ensure nested [[img], ...] format works
+            assert isinstance(images[0], list)
             bsz = len(images)
             return {
                 "input_ids": torch.full((bsz, 10), 99, dtype=torch.long),

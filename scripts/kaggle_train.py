@@ -190,6 +190,7 @@ def build_aligned_teacher_inputs(
     text_input_ids: torch.Tensor,
     text_attn_mask: torch.Tensor,
     device: torch.device,
+    model_dtype: torch.dtype | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build teacher multimodal inputs so <image> tokens are preserved and text tokens align 1:1."""
     if hasattr(processor, "apply_chat_template"):
@@ -204,13 +205,23 @@ def build_aligned_teacher_inputs(
     else:
         img_prompt = "<image>"
 
-    img_inputs = processor(
-        images=pil_imgs,
-        text=[img_prompt] * len(pil_imgs),
-        padding=True,
-        truncation=False,
-        return_tensors="pt",
-    )
+    prompts = [img_prompt] * len(pil_imgs)
+    # SmolVLM/Idefics3 processors expect nested [[img], ...] for 1 image per batch item;
+    # fall back to flat [img, ...] for processors that only accept a flat list.
+    try:
+        img_inputs = processor(
+            images=[[img] for img in pil_imgs],
+            text=prompts,
+            padding=True,
+            return_tensors="pt",
+        )
+    except (ValueError, TypeError):
+        img_inputs = processor(
+            images=pil_imgs,
+            text=prompts,
+            padding=True,
+            return_tensors="pt",
+        )
 
     prefix_ids = img_inputs["input_ids"].to(device)
     prefix_mask = img_inputs.get("attention_mask", torch.ones_like(prefix_ids)).to(device)
@@ -224,7 +235,10 @@ def build_aligned_teacher_inputs(
     }
     for k, v in img_inputs.items():
         if k not in ("input_ids", "attention_mask") and isinstance(v, torch.Tensor):
-            model_inputs[k] = v.to(device)
+            t = v.to(device)
+            if model_dtype is not None and torch.is_floating_point(t):
+                t = t.to(dtype=model_dtype)
+            model_inputs[k] = t
     return model_inputs
 
 
@@ -233,10 +247,18 @@ def load_hf_teacher(teacher_id: str, device: torch.device, amp_dtype: torch.dtyp
 
     print(f"Loading HF teacher: {teacher_id}")
     processor = AutoProcessor.from_pretrained(teacher_id)
-    teacher = AutoModelForImageTextToText.from_pretrained(
-        teacher_id,
-        torch_dtype=amp_dtype if device.type == "cuda" else torch.float32,
-    ).to(device).eval()
+    target_dtype = amp_dtype if device.type == "cuda" else torch.float32
+    try:
+        teacher = AutoModelForImageTextToText.from_pretrained(
+            teacher_id,
+            dtype=target_dtype,
+        )
+    except TypeError:
+        teacher = AutoModelForImageTextToText.from_pretrained(
+            teacher_id,
+            torch_dtype=target_dtype,
+        )
+    teacher = teacher.to(device).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
     return teacher, processor
@@ -421,27 +443,29 @@ def main() -> None:
                 images, input_ids, target_ids = batch
                 text_attn_mask = None
 
+            amp_ctx = (
+                torch.amp.autocast("cuda", dtype=amp_dtype)
+                if use_amp
+                else nullcontext()
+            )
             teacher_logits = None
             teacher_hidden = None
             if teacher is not None:
-                with torch.no_grad():
+                teacher_dtype = next(teacher.parameters()).dtype
+                with torch.no_grad(), amp_ctx:
                     t_inputs = build_aligned_teacher_inputs(
                         processor,
                         pil_imgs,
                         input_ids,
                         text_attn_mask,
                         device,
+                        model_dtype=teacher_dtype,
                     )
                     t_out = teacher(**t_inputs, output_hidden_states=True)
                     t_len = input_ids.size(1)
                     teacher_logits = t_out.logits[:, -t_len:, :]
                     teacher_hidden = t_out.hidden_states[-1][:, -t_len:, :]
 
-            amp_ctx = (
-                torch.amp.autocast("cuda", dtype=amp_dtype)
-                if use_amp
-                else nullcontext()
-            )
             with amp_ctx:
                 out = model(input_ids, images=images, hard_exit=False)
                 loss, m = criterion(
