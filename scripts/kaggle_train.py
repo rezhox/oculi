@@ -185,13 +185,16 @@ def build_hf_stream(
     threading.Thread(target=_producer, daemon=True).start()
     while True:
         imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs = q.get()
-        yield (
-            imgs_cpu.to(device, non_blocking=True),
-            ids_cpu.to(device, non_blocking=True),
-            mask_cpu.to(device, non_blocking=True),
-            tgt_cpu.to(device, non_blocking=True),
-            pil_imgs,
-        )
+        if device is None:
+            yield imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs
+        else:
+            yield (
+                imgs_cpu.to(device, non_blocking=True),
+                ids_cpu.to(device, non_blocking=True),
+                mask_cpu.to(device, non_blocking=True),
+                tgt_cpu.to(device, non_blocking=True),
+                pil_imgs,
+            )
 
 
 def check_hf_dependencies(need_teacher: bool) -> None:
@@ -342,7 +345,8 @@ def _run_teacher_slice(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     teacher_dtype = next(teacher.parameters()).dtype
     amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else nullcontext()
-    with torch.no_grad(), amp_ctx:
+    dev_ctx = torch.cuda.device(target_device) if target_device.type == "cuda" else nullcontext()
+    with dev_ctx, torch.no_grad(), amp_ctx:
         t_inputs = build_aligned_teacher_inputs(
             processor,
             pil_slice,
@@ -353,8 +357,10 @@ def _run_teacher_slice(
         )
         t_out = teacher(**t_inputs, output_hidden_states=True)
         t_len = ids_slice.size(1)
-        logits = t_out.logits[:, -t_len:, :].to(out_device, non_blocking=True)
-        hidden = t_out.hidden_states[-1][:, -t_len:, :].to(out_device, non_blocking=True)
+        logits = t_out.logits[:, -t_len:, :].to(out_device)
+        hidden = t_out.hidden_states[-1][:, -t_len:, :].to(out_device)
+        if target_device.type == "cuda" and target_device != out_device:
+            torch.cuda.synchronize(target_device)
         return logits, hidden
 
 
@@ -432,9 +438,9 @@ def main() -> None:
     parser.add_argument("--grad-checkpoint", action="store_true", help="Save activation VRAM on T4/P100")
     parser.add_argument(
         "--multi-gpu",
-        choices=["dp", "single"],
-        default="dp",
-        help="dp: single-process DataParallel across all GPUs; single: cuda:0 only",
+        choices=["pipeline", "single"],
+        default="pipeline",
+        help="pipeline: async overlap Teacher on cuda:1 + Student on cuda:0; single: cuda:0 only",
     )
 
     parser.add_argument("--muon-lr", type=float, default=0.02)
@@ -448,9 +454,15 @@ def main() -> None:
     args = parser.parse_args()
 
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    gpu_ids = list(range(n_gpus)) if (args.multi_gpu == "dp" and n_gpus >= 2) else ([0] if n_gpus >= 1 else [])
+    gpu_ids = list(range(n_gpus)) if n_gpus >= 1 else []
     device = torch.device("cuda:0" if gpu_ids else "cpu")
-    use_dp = len(gpu_ids) >= 2
+    use_async_pipeline = (
+        args.multi_gpu == "pipeline"
+        and n_gpus >= 2
+        and args.mode == "hf"
+        and args.teacher.lower() != "none"
+    )
+    teacher_device = torch.device("cuda:1") if use_async_pipeline else device
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     # Run student in fp32 on T4 (float16) to eliminate fp16 NaN overflows; use bfloat16 where supported
@@ -496,30 +508,17 @@ def main() -> None:
         print(f"Resumed from {resume_path} at step={start_step}, best_loss={best_loss:.4f}")
     else:
         gpu_desc = (
-            f"DataParallel across {len(gpu_ids)} GPUs {gpu_ids}"
-            if use_dp
+            f"Async Dual-GPU Pipeline: Student on {device} | Teacher on {teacher_device}"
+            if use_async_pipeline
             else f"{device}"
         )
         print(f"Starting fresh training for {cfg.name} on {gpu_desc} (saving to {ckpt_dir})")
 
-    dp_model: nn.Module = (
-        nn.DataParallel(_TupleStudent(raw_model), device_ids=gpu_ids)
-        if use_dp
-        else raw_model
-    )
-
-    teachers: list[nn.Module] = []
+    teacher = None
     if args.mode == "hf":
         check_hf_dependencies(need_teacher=(args.teacher.lower() != "none"))
         if args.teacher.lower() != "none":
-            t0_model, processor = load_hf_teacher(args.teacher, device, amp_dtype)
-            teachers.append(t0_model)
-            for gid in gpu_ids[1:]:
-                print(f"Cloning teacher replica onto cuda:{gid} for parallel inference...")
-                t_rep = copy.deepcopy(t0_model).to(torch.device(f"cuda:{gid}")).eval()
-                for p in t_rep.parameters():
-                    p.requires_grad_(False)
-                teachers.append(t_rep)
+            teacher, processor = load_hf_teacher(args.teacher, teacher_device, amp_dtype)
         else:
             from transformers import AutoTokenizer
             processor = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M-Instruct")
@@ -532,7 +531,7 @@ def main() -> None:
             args.batch_size,
             args.text_len,
             args.image_size,
-            device,
+            None if use_async_pipeline else device,
         )
     else:
         batch_iter = synthetic_batch_iterator(
@@ -588,12 +587,46 @@ def main() -> None:
             )
         print(f"Saved checkpoint: {latest} & {step_ckpt} (best_loss={best_loss:.4f})")
 
-    dp_model.train()
     raw_model.train()
     last_loss_val = best_loss
     last_preview_img = None
     last_preview_loops = None
-    teacher_pool = ThreadPoolExecutor(max_workers=max(1, len(teachers))) if len(teachers) > 1 else None
+    stop_event = threading.Event()
+    ready_queue: queue.Queue = queue.Queue(maxsize=2)
+
+    if use_async_pipeline and teacher is not None:
+        def _teacher_worker() -> None:
+            try:
+                while not stop_event.is_set():
+                    imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs = next(batch_iter)
+                    t_logits, t_hidden = _run_teacher_slice(
+                        teacher,
+                        processor,
+                        pil_imgs,
+                        ids_cpu,
+                        mask_cpu,
+                        teacher_device,
+                        device,
+                        amp_dtype,
+                        use_amp,
+                    )
+                    item = (
+                        imgs_cpu.to(device),
+                        ids_cpu.to(device),
+                        tgt_cpu.to(device),
+                        t_logits,
+                        t_hidden,
+                    )
+                    while not stop_event.is_set():
+                        try:
+                            ready_queue.put(("OK", item), timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+            except Exception as exc:
+                ready_queue.put(("ERR", exc))
+
+        threading.Thread(target=_teacher_worker, daemon=True).start()
 
     try:
         for step in range(start_step + 1, args.total_steps + 1):
@@ -604,62 +637,39 @@ def main() -> None:
 
             accum_metrics: dict[str, float] = {}
             for _ in range(args.grad_accum):
-                batch = next(batch_iter)
-                if step == start_step + 1:
-                    print("[step 1] batch fetched, running teacher...", flush=True)
-                if args.mode == "hf":
-                    images, input_ids, text_attn_mask, target_ids, pil_imgs = batch
+                if use_async_pipeline and teacher is not None:
+                    kind, payload = ready_queue.get()
+                    if kind == "ERR":
+                        raise payload
+                    images, input_ids, target_ids, teacher_logits, teacher_hidden = payload
+                    if step == start_step + 1:
+                        print("[step 1] async teacher batch ready, running student on cuda:0...", flush=True)
                 else:
-                    images, input_ids, target_ids = batch
-                    text_attn_mask = None
+                    batch = next(batch_iter)
+                    if step == start_step + 1:
+                        print("[step 1] batch fetched, running teacher...", flush=True)
+                    if args.mode == "hf":
+                        images, input_ids, text_attn_mask, target_ids, pil_imgs = batch
+                    else:
+                        images, input_ids, target_ids = batch
+                        text_attn_mask = None
 
-                amp_ctx = (
-                    torch.amp.autocast("cuda", dtype=amp_dtype)
-                    if use_amp
-                    else nullcontext()
-                )
-                teacher_logits = None
-                teacher_hidden = None
-                if teachers:
-                    if len(teachers) == 1 or len(pil_imgs) < len(teachers):
+                    teacher_logits = None
+                    teacher_hidden = None
+                    if teacher is not None:
                         teacher_logits, teacher_hidden = _run_teacher_slice(
-                            teachers[0],
+                            teacher,
                             processor,
                             pil_imgs,
                             input_ids,
                             text_attn_mask,
-                            device,
+                            teacher_device,
                             device,
                             amp_dtype,
                             use_amp,
                         )
-                    else:
-                        n_t = len(teachers)
-                        bsz = len(pil_imgs)
-                        splits = [
-                            (i * bsz // n_t, (i + 1) * bsz // n_t) for i in range(n_t)
-                        ]
-                        futures = [
-                            teacher_pool.submit(
-                                _run_teacher_slice,
-                                teachers[i],
-                                processor,
-                                pil_imgs[s:e],
-                                input_ids[s:e],
-                                text_attn_mask[s:e],
-                                torch.device(f"cuda:{gpu_ids[i]}"),
-                                device,
-                                amp_dtype,
-                                use_amp,
-                            )
-                            for i, (s, e) in enumerate(splits)
-                        ]
-                        results = [fut.result() for fut in futures]
-                        teacher_logits = torch.cat([r[0] for r in results], dim=0)
-                        teacher_hidden = torch.cat([r[1] for r in results], dim=0)
-
-                if step == start_step + 1:
-                    print("[step 1] teacher done, running student forward+backward...", flush=True)
+                    if step == start_step + 1:
+                        print("[step 1] teacher done, running student forward+backward...", flush=True)
 
                 student_amp_ctx = (
                     torch.amp.autocast("cuda", dtype=amp_dtype)
@@ -667,20 +677,7 @@ def main() -> None:
                     else nullcontext()
                 )
                 with student_amp_ctx:
-                    if use_dp:
-                        logits, hidden, exp_loops, halt_probs, patch_loops = dp_model(input_ids, images)
-                        from smallestai.model import ModelOutput
-                        out = ModelOutput(
-                            logits=logits,
-                            hidden_states=hidden,
-                            expected_loops=exp_loops,
-                            halt_probs=halt_probs,
-                            avg_pass_ratio=exp_loops.mean() / float(cfg.max_loops),
-                            patch_loops=patch_loops,
-                        )
-                    else:
-                        out = raw_model(input_ids, images=images, hard_exit=False)
-
+                    out = raw_model(input_ids, images=images, hard_exit=False)
                     loss, m = criterion(
                         out,
                         target_ids,
@@ -693,8 +690,6 @@ def main() -> None:
                         s_ok = bool(torch.isfinite(out.logits).all())
                         l_ok = bool(torch.isfinite(out.expected_loops).all())
                         del out, loss
-                        if use_dp:
-                            del logits, hidden, exp_loops, halt_probs, patch_loops
                         if use_amp:
                             torch.cuda.empty_cache()
                         diag = _diagnose_nan(raw_model, input_ids, images)
@@ -769,8 +764,12 @@ def main() -> None:
                     print(f"Stopping cleanly due to {reason} at step {step}. Re-run with --resume auto to continue.")
                     break
     finally:
-        if teacher_pool is not None:
-            teacher_pool.shutdown(wait=False)
+        stop_event.set()
+        while not ready_queue.empty():
+            try:
+                ready_queue.get_nowait()
+            except queue.Empty:
+                break
 
 
 if __name__ == "__main__":
