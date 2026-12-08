@@ -88,7 +88,7 @@ class DistillationLoss(nn.Module):
         valid_mask = target_ids != ignore_index
 
         ce_loss = F.cross_entropy(
-            student_text_logits.reshape(-1, student_text_logits.size(-1)),
+            student_text_logits.float().reshape(-1, student_text_logits.size(-1)),
             target_ids.reshape(-1),
             ignore_index=ignore_index,
         )

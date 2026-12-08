@@ -17,8 +17,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return norm * self.weight
+        x_f = x.float()
+        norm = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return norm.to(x.dtype) * self.weight
 
 
 class BitLinear(nn.Linear):
@@ -158,17 +159,18 @@ class ManifoldHyperConnection(nn.Module):
 
     def doubly_stochastic_h_res(self) -> torch.Tensor:
         """Project logits to a doubly-stochastic matrix using Sinkhorn-Knopp."""
-        m = torch.exp(self.h_res_logits - self.h_res_logits.amax(dim=-1, keepdim=True))
+        logits = self.h_res_logits.float()
+        m = torch.exp(logits - logits.amax(dim=-1, keepdim=True))
         for _ in range(self.sinkhorn_iters):
             m = m / m.sum(dim=-1, keepdim=True).clamp(min=1e-6)
             m = m / m.sum(dim=-2, keepdim=True).clamp(min=1e-6)
-        return m
+        return m.to(self.h_res_logits.dtype)
 
     def pre_mix(self, streams: torch.Tensor) -> torch.Tensor:
         """Collapse (B, L, S, D) multi-stream state into single (B, L, D) layer input."""
         if self.n_streams == 1:
             return streams.squeeze(2)
-        w_pre = F.softmax(self.h_pre_logits, dim=0)  # (S,)
+        w_pre = F.softmax(self.h_pre_logits.float(), dim=0).to(streams.dtype)  # (S,)
         return torch.einsum("s,blsd->bld", w_pre, streams)
 
     def post_mix(self, streams: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:

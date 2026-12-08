@@ -82,12 +82,12 @@ class GatedDeltaNet2(nn.Module):
         k = self.k_conv(self.k_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
         v = self.v_conv(self.v_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
 
-        q = F.normalize(q, p=2, dim=-1).transpose(1, 2)  # (B, H, L, D_h)
-        k = F.normalize(k, p=2, dim=-1).transpose(1, 2)
-        v = v.transpose(1, 2)
+        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).transpose(1, 2)  # (B, H, L, D_h)
+        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).transpose(1, 2)
+        v = v.float().transpose(1, 2)
 
-        g = torch.sigmoid(self.alpha_proj(x)).transpose(1, 2)     # (B, H, L)
-        beta = torch.sigmoid(self.beta_proj(x)).transpose(1, 2)   # (B, H, L)
+        g = torch.sigmoid(self.alpha_proj(x).float()).transpose(1, 2)     # (B, H, L)
+        beta = torch.sigmoid(self.beta_proj(x).float()).transpose(1, 2)   # (B, H, L)
 
         pad_len = (c_size - (seq_len % c_size)) % c_size
         if pad_len > 0:
