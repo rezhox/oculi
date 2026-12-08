@@ -272,7 +272,9 @@ def build_aligned_teacher_inputs(
 
 def load_hf_teacher(teacher_id: str, device: torch.device, amp_dtype: torch.dtype):
     from transformers import AutoModelForImageTextToText, AutoProcessor
+    from transformers.utils import logging as hf_logging
 
+    hf_logging.set_verbosity_error()
     print(f"Loading HF teacher: {teacher_id}")
     processor = AutoProcessor.from_pretrained(teacher_id)
     # Disable multi-crop splitting so SmolVLM2 encodes 1 frame per image instead of 5-17 tiles
@@ -401,7 +403,9 @@ def main() -> None:
     use_dp = len(gpu_ids) >= 2
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+    # Run student in fp32 on T4 (float16) to eliminate fp16 NaN overflows; use bfloat16 where supported
+    student_use_amp = use_amp and (amp_dtype == torch.bfloat16)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
 
     cfg = ModelConfig.preset_56m() if args.preset == "56m" else ModelConfig.preset_32m()
     cfg.use_bitlinear = args.bitlinear
@@ -607,7 +611,12 @@ def main() -> None:
                 if step == start_step + 1:
                     print("[step 1] teacher done, running student forward+backward...", flush=True)
 
-                with amp_ctx:
+                student_amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=amp_dtype)
+                    if student_use_amp
+                    else nullcontext()
+                )
+                with student_amp_ctx:
                     if use_dp:
                         logits, hidden, exp_loops, halt_probs, patch_loops = dp_model(input_ids, images)
                         from smallestai.model import ModelOutput
@@ -628,6 +637,15 @@ def main() -> None:
                         teacher_logits=teacher_logits,
                         teacher_hidden=teacher_hidden,
                     )
+                    if not torch.isfinite(loss):
+                        t_ok = True if teacher_logits is None else bool(torch.isfinite(teacher_logits).all())
+                        th_ok = True if teacher_hidden is None else bool(torch.isfinite(teacher_hidden).all())
+                        raise RuntimeError(
+                            f"Non-finite loss at step {step}: "
+                            f"teacher_logits_ok={t_ok}, teacher_hidden_ok={th_ok}, "
+                            f"student_logits_ok={bool(torch.isfinite(out.logits).all())}, "
+                            f"expected_loops_ok={bool(torch.isfinite(out.expected_loops).all())}"
+                        )
                     scaled_loss = loss / float(args.grad_accum)
 
                 if scaler.is_enabled():
