@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from datetime import timedelta
 import json
 import math
 import os
@@ -323,6 +324,9 @@ def _spawn_worker(rank: int, world_size: int, port: int, args: argparse.Namespac
     os.environ["RANK"] = str(rank)
     os.environ["LOCAL_RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
+    # Kaggle T4x2 Docker VMs block GPU-direct PCIe P2P; disabling P2P prevents NCCL 100%-GPU hang
+    os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+    os.environ.setdefault("NCCL_IB_DISABLE", "1")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     if hasattr(sys.stderr, "reconfigure"):
@@ -387,12 +391,21 @@ def _run_worker(args: argparse.Namespace) -> None:
     is_ddp = "LOCAL_RANK" in os.environ and torch.cuda.is_available()
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     if is_ddp:
-        dist.init_process_group(backend="nccl")
+        os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+        os.environ.setdefault("NCCL_IB_DISABLE", "1")
         local_rank = int(os.environ["LOCAL_RANK"])
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
+        try:
+            dist.init_process_group(
+                backend="nccl",
+                device_id=device,
+                timeout=timedelta(minutes=5),
+            )
+        except TypeError:
+            dist.init_process_group(backend="nccl", timeout=timedelta(minutes=5))
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
         teacher_device = device
     else:
         rank = 0
@@ -463,7 +476,7 @@ def _run_worker(args: argparse.Namespace) -> None:
         print(f"Starting fresh training for {cfg.name} on {gpu_desc} (saving to {ckpt_dir})")
 
     model: torch.nn.Module = (
-        DDP(raw_model, device_ids=[local_rank], find_unused_parameters=True)
+        DDP(raw_model, device_ids=[local_rank], find_unused_parameters=False)
         if is_ddp
         else raw_model
     )
