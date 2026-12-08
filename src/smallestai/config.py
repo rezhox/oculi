@@ -102,7 +102,7 @@ class DistillConfig:
     total_steps: int = 1000
     batch_size: int = 4
     seq_len: int = 256
-    muon_lr: float = 0.02
+    muon_lr: float = 0.005
     adamw_lr: float = 3e-4
     weight_decay: float = 0.01
     grad_clip: float = 1.0

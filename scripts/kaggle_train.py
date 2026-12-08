@@ -402,9 +402,11 @@ def _diagnose_nan(
 
     try:
         with torch.no_grad():
-            s_out = raw_model(input_ids[:1], images=images[:1], hard_exit=False)
+            s_out = raw_model(input_ids, images=images, hard_exit=False)
+        max_w = max(float(p.detach().abs().max()) for p in raw_model.parameters())
         parts.append(f"single_gpu_logits_ok={bool(torch.isfinite(s_out.logits).all())}")
         parts.append(f"single_gpu_loops_ok={bool(torch.isfinite(s_out.expected_loops).all())}")
+        parts.append(f"max_param_abs={max_w:.3g}")
         parts.append(f"first_bad_module={first_bad[0] if first_bad else 'none'}")
     except Exception as exc:
         parts.append(f"single_gpu_diag_err={exc}")
@@ -443,7 +445,7 @@ def main() -> None:
         help="pipeline: async overlap Teacher on cuda:1 + Student on cuda:0; single: cuda:0 only",
     )
 
-    parser.add_argument("--muon-lr", type=float, default=0.02)
+    parser.add_argument("--muon-lr", type=float, default=0.005)
     parser.add_argument("--adamw-lr", type=float, default=3e-4)
     parser.add_argument("--checkpoint-dir", type=str, default=str(default_checkpoint_dir()))
     parser.add_argument("--resume", type=str, default="auto", help="auto | none | /path/to/ckpt.pt")

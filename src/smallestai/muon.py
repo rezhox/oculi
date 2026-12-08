@@ -98,8 +98,12 @@ class MuonAdamWHybrid:
             update = g + self.momentum * buf
             ortho = zeropower_via_newtonschulz5(update, steps=self.ns_steps)
 
-            # Match RMS update scale across rectangular layers
-            scale = 0.2 * math.sqrt(max(p.size(0), p.size(1)))
+            # Match RMS update scale 0.2 across rectangular layers: RMS(UV^T) = 1/sqrt(max(m,n))
+            # so multiplying by sqrt(max(m, n)) * ... -> 0.2 * sqrt(max(1, m / n))? Wait:
+            # For m x n matrix with spectral norm 1, RMS is sqrt(min(m,n)/(m*n)) = 1/sqrt(max(m,n)).
+            # Moonlight Muon scales by 0.2 * sqrt(max(m, n)) ONLY when base LR is ~1e-3 (AdamW-matched),
+            # whereas standard Muon (LR ~0.02) scales by sqrt(max(1, m / n)) (~1.0-1.6).
+            scale = math.sqrt(max(1.0, float(p.size(0)) / float(p.size(1))))
             if self.weight_decay > 0:
                 p.mul_(1.0 - self.muon_lr * self.weight_decay)
             p.add_(ortho, alpha=-self.muon_lr * scale)
