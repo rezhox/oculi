@@ -15,11 +15,11 @@ python scripts/kaggle_train.py \
   --mode hf \
   --teacher HuggingFaceTB/SmolVLM2-500M-Video-Instruct \
   --dataset HuggingFaceM4/the_cauldron \
-  --dataset-config docvqa \
+  --dataset-config docvqa,screen2words,vqav2,chartqa,ai2d,textvqa \
   --total-steps 10000 \
   --batch-size 10 \
   --grad-accum 1 \
-  --save-every 200 \
+  --save-every 100 \
   --max-minutes 500 \
   --resume auto
 ```

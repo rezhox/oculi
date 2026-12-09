@@ -14,19 +14,19 @@ In a Kaggle Notebook (Accelerator: **GPU T4 x2** or **P100** or **L4**):
 ```
 
 ```bash
-# Cell 2: Parallel Dual-GPU T4x2 DDP training (automatically uses both GPUs simultaneously!)
+# Cell 2: Multi-dataset distillation (docs + Android screens + scenes + charts + diagrams)
 !python -u scripts/kaggle_train.py \
   --preset 56m \
   --mode hf \
   --teacher HuggingFaceTB/SmolVLM2-500M-Video-Instruct \
   --dataset HuggingFaceM4/the_cauldron \
-  --dataset-config docvqa \
+  --dataset-config docvqa,screen2words,vqav2,chartqa,ai2d,textvqa \
   --total-steps 10000 \
   --batch-size 10 \
   --grad-accum 1 \
   --image-size 256 \
   --text-len 128 \
-  --save-every 200 \
+  --save-every 100 \
   --max-minutes 500 \
   --resume auto
 ```

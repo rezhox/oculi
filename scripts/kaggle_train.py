@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import random
 import signal
 import sys
 import threading
@@ -101,6 +102,25 @@ def synthetic_batch_iterator(
         yield images, input_ids, target_ids
 
 
+def _parse_dataset_specs(dataset_name: str, dataset_config: str | None) -> list[tuple[str, str | None]]:
+    """Parse comma-separated configs or repo:config specs into (repo_id, config_name) pairs."""
+    if not dataset_config:
+        return [(dataset_name, None)]
+    specs: list[tuple[str, str | None]] = []
+    for raw in dataset_config.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" in item:
+            repo, cfg = item.split(":", 1)
+            specs.append((repo.strip(), cfg.strip() or None))
+        elif "/" in item:
+            specs.append((item, None))
+        else:
+            specs.append((dataset_name, item))
+    return specs or [(dataset_name, None)]
+
+
 def build_hf_stream(
     dataset_name: str,
     dataset_config: str | None,
@@ -109,28 +129,42 @@ def build_hf_stream(
     batch_size: int,
     text_len: int,
     image_size: int,
-    device: torch.device,
+    device: torch.device | None,
     rank: int = 0,
     world_size: int = 1,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list]]:
-    """Stream image+text QA examples from Hugging Face datasets."""
+    """Stream & round-robin mix image+text QA examples across one or more HF datasets."""
     from datasets import load_dataset
     from PIL import Image
     import torchvision.transforms.functional as TF
 
-    ds = load_dataset(dataset_name, dataset_config, split=split, streaming=True)
+    specs = _parse_dataset_specs(dataset_name, dataset_config)
     tokenizer = getattr(processor, "tokenizer", processor)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+
+    def open_iter(repo: str, cfg: str | None):
+        ds = load_dataset(repo, cfg, split=split, streaming=True)
+        return iter(ds)
 
     def extract_pair(row: dict) -> tuple[Image.Image | None, str]:
         img = row.get("image")
         if img is None and isinstance(row.get("images"), list) and row["images"]:
             img = row["images"][0]
         if isinstance(row.get("texts"), list) and row["texts"]:
-            turn = row["texts"][0]
+            turn = random.choice(row["texts"])
             text = f"User: {turn.get('user', '')}\nAssistant: {turn.get('assistant', '')}"
-        elif "question" in row and "answer" in row:
-            text = f"User: {row['question']}\nAssistant: {row['answer']}"
+        elif "instruction" in row and ("bbox" in row or "point" in row or "answer" in row):
+            ans = row.get("bbox", row.get("point", row.get("answer", "")))
+            if isinstance(ans, list):
+                ans = [round(v, 3) if isinstance(v, float) else v for v in ans]
+            text = f"User: Locate UI element: {row['instruction']}\nAssistant: {ans}"
+        elif "question" in row and ("answer" in row or "answers" in row):
+            ans = row.get("answer", row.get("answers", ""))
+            if isinstance(ans, list) and ans:
+                ans = ans[0]
+            text = f"User: {row['question']}\nAssistant: {ans}"
+        elif "caption" in row:
+            text = f"User: Describe this image.\nAssistant: {row['caption']}"
         elif "text" in row:
             text = str(row["text"])
         else:
@@ -138,53 +172,77 @@ def build_hf_stream(
         if img is not None and not isinstance(img, Image.Image):
             img = Image.fromarray(img)
         if img is not None:
+            if img.width < 8 or img.height < 8:
+                return None, text
             img = img.convert("RGB").resize((image_size, image_size))
         return img, text
 
     def _raw_iter() -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list]]:
+        streams = [{"repo": r, "cfg": c, "it": open_iter(r, c)} for r, c in specs]
+        stream_idx = 0
+        imgs_t, pil_imgs, texts = [], [], []
+        seen = 0
         while True:
-            imgs_t, pil_imgs, texts = [], [], []
-            for idx, row in enumerate(ds):
-                if world_size > 1 and (idx % world_size) != rank:
-                    continue
-                img, text = extract_pair(row)
-                if img is None:
-                    continue
-                imgs_t.append(TF.to_tensor(img))
-                pil_imgs.append(img)
-                texts.append(text)
-                if len(imgs_t) == batch_size:
-                    enc = tokenizer(
-                        texts,
-                        truncation=True,
-                        max_length=text_len,
-                        padding="max_length",
-                        return_tensors="pt",
-                    )
-                    input_ids = enc["input_ids"]
-                    attn_mask = enc["attention_mask"]
-                    target_ids = torch.roll(input_ids, shifts=-1, dims=1)
-                    target_ids[:, -1] = -100
-                    target_ids[target_ids == pad_id] = -100
-                    yield (
-                        torch.stack(imgs_t, dim=0),
-                        input_ids,
-                        attn_mask,
-                        target_ids,
-                        pil_imgs,
-                    )
-                    imgs_t, pil_imgs, texts = [], [], []
+            cur = streams[stream_idx % len(streams)]
+            stream_idx += 1
+            try:
+                row = next(cur["it"])
+            except StopIteration:
+                cur["it"] = open_iter(cur["repo"], cur["cfg"])
+                continue
+            except Exception as exc:
+                print(f"[stream warn] {cur['repo']}:{cur['cfg']} ({exc}); reopening...", flush=True)
+                time.sleep(1.0)
+                cur["it"] = open_iter(cur["repo"], cur["cfg"])
+                continue
+
+            seen += 1
+            if world_size > 1 and (seen % world_size) != rank:
+                continue
+            img, text = extract_pair(row)
+            if img is None:
+                continue
+            imgs_t.append(TF.to_tensor(img))
+            pil_imgs.append(img)
+            texts.append(text)
+            if len(imgs_t) == batch_size:
+                enc = tokenizer(
+                    texts,
+                    truncation=True,
+                    max_length=text_len,
+                    padding="max_length",
+                    return_tensors="pt",
+                )
+                input_ids = enc["input_ids"]
+                attn_mask = enc["attention_mask"]
+                target_ids = torch.roll(input_ids, shifts=-1, dims=1)
+                target_ids[:, -1] = -100
+                target_ids[target_ids == pad_id] = -100
+                yield (
+                    torch.stack(imgs_t, dim=0),
+                    input_ids,
+                    attn_mask,
+                    target_ids,
+                    pil_imgs,
+                )
+                imgs_t, pil_imgs, texts = [], [], []
 
     # Background prefetch so HF image downloading overlaps with GPU training
     q: queue.Queue = queue.Queue(maxsize=4)
 
     def _producer() -> None:
-        for item in _raw_iter():
-            q.put(item)
+        try:
+            for item in _raw_iter():
+                q.put(("OK", item))
+        except Exception as exc:
+            q.put(("ERR", exc))
 
     threading.Thread(target=_producer, daemon=True).start()
     while True:
-        imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs = q.get()
+        kind, payload = q.get()
+        if kind == "ERR":
+            raise payload
+        imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs = payload
         if device is None:
             yield imgs_cpu, ids_cpu, mask_cpu, tgt_cpu, pil_imgs
         else:
@@ -427,7 +485,12 @@ def main() -> None:
     parser.add_argument("--mode", choices=["hf", "synthetic"], default="hf")
     parser.add_argument("--teacher", type=str, default="HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
     parser.add_argument("--dataset", type=str, default="HuggingFaceM4/the_cauldron")
-    parser.add_argument("--dataset-config", type=str, default="docvqa")
+    parser.add_argument(
+        "--dataset-config",
+        type=str,
+        default="docvqa,screen2words,vqav2,chartqa,ai2d,textvqa",
+        help="Comma-separated configs in --dataset, or repo:config overrides",
+    )
     parser.add_argument("--split", type=str, default="train")
 
     parser.add_argument("--total-steps", type=int, default=5000)
