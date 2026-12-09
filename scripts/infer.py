@@ -19,6 +19,7 @@ from smallestai.checkpoint import find_latest_checkpoint, load_checkpoint
 from smallestai.config import ModelConfig
 from smallestai.heatmap import format_ascii_heatmap, render_foveated_heatmap
 from smallestai.model import SmallestVisionModel
+from smallestai.vision_stem import letterbox_image
 
 
 def resolve_checkpoint(ckpt_arg: str) -> Path:
@@ -99,7 +100,7 @@ def main() -> None:
     print(f"Loaded {ckpt_path} (step={step}, best_loss={best_loss:.4f}) on {device}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
-    img_pil = Image.open(args.image).convert("RGB").resize((args.image_size, args.image_size))
+    img_pil = letterbox_image(Image.open(args.image), args.image_size)
     img_tensor = TF.to_tensor(img_pil).unsqueeze(0).to(device)
 
     answer, patch_loops = generate_answer(

@@ -44,6 +44,7 @@ from smallestai.distill import DistillationLoss
 from smallestai.heatmap import render_foveated_heatmap
 from smallestai.model import SmallestVisionModel
 from smallestai.muon import MuonAdamWHybrid
+from smallestai.vision_stem import letterbox_image
 
 
 class StopRequested:
@@ -142,9 +143,20 @@ def build_hf_stream(
     tokenizer = getattr(processor, "tokenizer", processor)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
-    def open_iter(repo: str, cfg: str | None):
-        ds = load_dataset(repo, cfg, split=split, streaming=True)
-        return iter(ds)
+    def open_iter(repo: str, cfg: str | None, max_attempts: int = 3):
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                ds = load_dataset(repo, cfg, split=split, streaming=True)
+                return iter(ds)
+            except Exception as exc:
+                last_exc = exc
+                print(
+                    f"[stream warn] opening {repo}:{cfg} attempt {attempt + 1}/{max_attempts} failed ({exc})",
+                    flush=True,
+                )
+                time.sleep(min(6.0, 1.5 * (attempt + 1)))
+        raise RuntimeError(f"Failed to open {repo}:{cfg}: {last_exc}")
 
     def extract_pair(row: dict) -> tuple[Image.Image | None, str]:
         img = row.get("image")
@@ -174,26 +186,49 @@ def build_hf_stream(
         if img is not None:
             if img.width < 8 or img.height < 8:
                 return None, text
-            img = img.convert("RGB").resize((image_size, image_size))
+            img = letterbox_image(img, image_size)
         return img, text
 
     def _raw_iter() -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list]]:
-        streams = [{"repo": r, "cfg": c, "it": open_iter(r, c)} for r, c in specs]
+        streams: list[dict] = []
+        for r, c in specs:
+            try:
+                streams.append({"repo": r, "cfg": c, "it": open_iter(r, c), "failures": 0})
+            except Exception as exc:
+                print(f"[stream warn] deferring {r}:{c} ({exc})", flush=True)
+                streams.append({"repo": r, "cfg": c, "it": None, "failures": 1})
+        if all(s["it"] is None for s in streams):
+            raise RuntimeError(f"Could not open any dataset streams from {specs}")
+
         stream_idx = 0
         imgs_t, pil_imgs, texts = [], [], []
         seen = 0
-        while True:
-            cur = streams[stream_idx % len(streams)]
+        while streams:
+            pos = stream_idx % len(streams)
+            cur = streams[pos]
             stream_idx += 1
             try:
+                if cur["it"] is None:
+                    cur["it"] = open_iter(cur["repo"], cur["cfg"], max_attempts=1)
                 row = next(cur["it"])
+                cur["failures"] = 0
             except StopIteration:
-                cur["it"] = open_iter(cur["repo"], cur["cfg"])
+                cur["it"] = None
                 continue
             except Exception as exc:
-                print(f"[stream warn] {cur['repo']}:{cur['cfg']} ({exc}); reopening...", flush=True)
+                cur["failures"] += 1
+                cur["it"] = None
+                print(
+                    f"[stream warn] {cur['repo']}:{cur['cfg']} ({exc}); failure {cur['failures']}/5",
+                    flush=True,
+                )
+                if cur["failures"] >= 5 and len(streams) > 1:
+                    print(f"[stream warn] dropping failing stream {cur['repo']}:{cur['cfg']}", flush=True)
+                    streams.pop(pos)
+                    continue
+                if cur["failures"] >= 5:
+                    raise RuntimeError(f"All dataset streams failed ({cur['repo']}:{cur['cfg']})") from exc
                 time.sleep(1.0)
-                cur["it"] = open_iter(cur["repo"], cur["cfg"])
                 continue
 
             seen += 1

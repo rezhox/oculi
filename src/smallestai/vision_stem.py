@@ -2,12 +2,40 @@
 
 from __future__ import annotations
 
+from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
 from .layers import RMSNorm
+
+
+def letterbox_image(
+    image: Image.Image,
+    target_size: int,
+    fill: tuple[int, int, int] = (0, 0, 0),
+) -> Image.Image:
+    """Resize RGB image to fit inside target_size x target_size while preserving aspect ratio."""
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid image dimensions: {(w, h)}")
+    if w == target_size and h == target_size:
+        return rgb
+
+    scale = float(target_size) / float(max(w, h))
+    new_w = max(1, min(target_size, int(round(w * scale))))
+    new_h = max(1, min(target_size, int(round(h * scale))))
+    resized = rgb.resize((new_w, new_h), resample=Image.Resampling.BICUBIC)
+    if new_w == target_size and new_h == target_size:
+        return resized
+
+    canvas = Image.new("RGB", (target_size, target_size), color=fill)
+    pad_x = (target_size - new_w) // 2
+    pad_y = (target_size - new_h) // 2
+    canvas.paste(resized, (pad_x, pad_y))
+    return canvas
 
 
 class EncoderFreeVisionStem(nn.Module):

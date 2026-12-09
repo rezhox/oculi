@@ -31,7 +31,7 @@ In a Kaggle Notebook (Accelerator: **GPU T4 x2** or **P100** or **L4**):
   --resume auto
 ```
 
-*(Tip: `--batch-size 10` per GPU × 2 GPUs = 20 images/step using ~11–14 GB VRAM on each T4 simultaneously; pass `--multi-gpu pipeline` only for huge 2.2B+ teachers, or `--teacher none` to skip distillation.)*
+*(Tip: By default on T4×2, `--multi-gpu pipeline` overlaps Teacher inference on `cuda:1` with Student training on `cuda:0` using `--batch-size 10` (~10.4 GB / 2.5 GB VRAM) and aspect-ratio-preserving letterboxing; pass `--teacher none` to skip distillation.)*
 
 ## Session 2+: Resume From Where You Left Off
 
