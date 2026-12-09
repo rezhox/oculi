@@ -82,8 +82,11 @@ class GatedDeltaNet2(nn.Module):
         k = self.k_conv(self.k_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
         v = self.v_conv(self.v_proj(x)).view(bsz, seq_len, self.n_heads, self.head_dim)
 
-        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).transpose(1, 2)  # (B, H, L, D_h)
-        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).transpose(1, 2)
+        q_f = q.float()
+        k_f = k.float()
+        # Smooth L2 normalization avoids F.normalize(..., eps=1e-6)'s 1e6x gradient spike near q,k -> 0
+        q = (q_f * torch.rsqrt((q_f * q_f).sum(dim=-1, keepdim=True) + 1e-4)).transpose(1, 2)  # (B, H, L, D_h)
+        k = (k_f * torch.rsqrt((k_f * k_f).sum(dim=-1, keepdim=True) + 1e-4)).transpose(1, 2)
         v = v.float().transpose(1, 2)
 
         g = 0.995 * torch.sigmoid(self.alpha_proj(x).float()).transpose(1, 2)  # (B, H, L)

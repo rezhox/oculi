@@ -823,8 +823,16 @@ def main() -> None:
 
             grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), dcfg.grad_clip)
             if not torch.isfinite(grad_norm):
+                bad_grads = [
+                    n
+                    for n, p in raw_model.named_parameters()
+                    if p.grad is not None and not torch.isfinite(p.grad).all()
+                ]
                 print(
-                    f"[step {step}] Non-finite grad_norm ({grad_norm}); skipping optimizer step to protect weights.",
+                    f"[step {step}] Non-finite grad_norm ({grad_norm}) | "
+                    f"bad={bad_grads[:5]} (n={len(bad_grads)}) | "
+                    f"ce={accum_metrics.get('ce', 0.0):.3f} kl={accum_metrics.get('kl', 0.0):.3f} "
+                    f"cka={accum_metrics.get('cka', 0.0):.3f}; skipping step.",
                     flush=True,
                 )
                 optimizer.zero_grad()

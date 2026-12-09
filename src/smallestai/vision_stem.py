@@ -14,7 +14,7 @@ from .layers import RMSNorm
 def letterbox_image(
     image: Image.Image,
     target_size: int,
-    fill: tuple[int, int, int] = (0, 0, 0),
+    fill: tuple[int, int, int] = (128, 128, 128),
 ) -> Image.Image:
     """Resize RGB image to fit inside target_size x target_size while preserving aspect ratio."""
     rgb = image.convert("RGB")

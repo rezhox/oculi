@@ -31,12 +31,16 @@ def linear_cka_loss(
     s = s - s.mean(dim=0, keepdim=True)
     t = t - t.mean(dim=0, keepdim=True)
 
-    # Use Gram formulation when N <= D, or cross-covariance when N > D
-    hsic_st = torch.linalg.matrix_norm(s.t() @ t, ord="fro").pow(2)
-    hsic_ss = torch.linalg.matrix_norm(s.t() @ s, ord="fro").pow(2)
-    hsic_tt = torch.linalg.matrix_norm(t.t() @ t, ord="fro").pow(2)
+    # Scale-normalize by detached max-abs (mathematically invariant for CKA & gradients; prevents fp32 overflow)
+    s = s / s.detach().abs().amax().clamp(min=1e-6)
+    t = t / t.detach().abs().amax().clamp(min=1e-6)
 
-    cka = hsic_st / torch.sqrt(hsic_ss * hsic_tt + 1e-8)
+    hsic_st = (s.t() @ t).pow(2).sum()
+    hsic_ss = (s.t() @ s).pow(2).sum()
+    hsic_tt = (t.t() @ t).pow(2).sum()
+
+    denom = torch.sqrt(hsic_ss.clamp(min=1e-12)) * torch.sqrt(hsic_tt.clamp(min=1e-12))
+    cka = hsic_st / denom.clamp(min=1e-8)
     return 1.0 - cka.clamp(0.0, 1.0)
 
 
@@ -51,7 +55,8 @@ def topk_logit_kl_loss(
     vocab = min(student_logits.size(-1), teacher_logits.size(-1))
     k = min(topk, vocab)
 
-    t_vals, t_idx = torch.topk(teacher_logits[..., :vocab].float() / temperature, k=k, dim=-1)
+    t_logits = torch.nan_to_num(teacher_logits[..., :vocab].float(), nan=0.0, posinf=1e4, neginf=-1e4)
+    t_vals, t_idx = torch.topk(t_logits / temperature, k=k, dim=-1)
     s_vals = torch.gather(student_logits[..., :vocab].float() / temperature, dim=-1, index=t_idx)
 
     t_probs = F.softmax(t_vals, dim=-1)
